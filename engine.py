@@ -1,5 +1,9 @@
 import math
 import statistics
+import threading
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 import requests
 import pandas as pd
 
@@ -15,6 +19,67 @@ SAMPLE_COORDS = {
 }
 _geo_cache = {}
 _time_cache = {}
+
+# ODsay 사용량 계측: 이 웹앱 서버가 실제로 발송하려고 시도한 요청만 집계한다.
+# ODsay 계정 전체의 공식 사용량을 조회하는 API가 아니며 서버 재시작 시 초기화된다.
+_usage_lock = threading.RLock()
+_usage_day = None
+_usage_requests = 0
+_usage_official_at_sync = None
+_usage_requests_at_sync = 0
+_usage_synced_at = None
+_KST = ZoneInfo("Asia/Seoul")
+
+
+def _rollover_usage_day():
+    """_usage_lock을 소유한 상태에서만 호출."""
+    global _usage_day, _usage_requests, _usage_official_at_sync
+    global _usage_requests_at_sync, _usage_synced_at
+    today = datetime.now(_KST).date().isoformat()
+    if today != _usage_day:
+        _usage_day = today
+        _usage_requests = 0
+        _usage_official_at_sync = None
+        _usage_requests_at_sync = 0
+        _usage_synced_at = None
+
+
+def record_odsay_request():
+    """캐시 미적중으로 실제 HTTP 요청을 시작할 때만 호출한다."""
+    global _usage_requests
+    with _usage_lock:
+        _rollover_usage_day()
+        _usage_requests += 1
+
+
+def set_odsay_official_usage(official_count):
+    """개발자가 ODsay 관리 페이지에서 본 '오늘 호출수'를 수동 반영."""
+    global _usage_official_at_sync, _usage_requests_at_sync, _usage_synced_at
+    official_count = int(official_count)
+    if official_count < 0:
+        raise ValueError("ODsay 호출수는 0 이상이어야 합니다.")
+    with _usage_lock:
+        _rollover_usage_day()
+        _usage_official_at_sync = official_count
+        _usage_requests_at_sync = _usage_requests
+        _usage_synced_at = datetime.now(_KST).strftime("%H:%M:%S")
+
+
+def get_odsay_usage_snapshot():
+    """현재 프로세스의 로컬 측정치 및 수동 동기화 후 예상 계정 호출수."""
+    with _usage_lock:
+        _rollover_usage_day()
+        estimate = None
+        if _usage_official_at_sync is not None:
+            estimate = (_usage_official_at_sync
+                        + max(0, _usage_requests - _usage_requests_at_sync))
+        return {
+            "day": _usage_day,
+            "app_attempts": _usage_requests,
+            "official_at_sync": _usage_official_at_sync,
+            "estimated_account_calls": estimate,
+            "synced_at": _usage_synced_at,
+        }
 
 def get_coord(place, kakao_key="", demo=False):
     place = place.strip()
@@ -61,6 +126,9 @@ def transit_minutes(a, b, odsay_key="", demo=False):
     key = (odsay_key, a, b)
     if key in _time_cache:
         return _time_cache[key]
+    # 카카오 검색, 무료 모드, 캐시 적중, 동일 지점에는 호출수를 더하지 않는다.
+    # 오류 응답이 나와도 전송 시도는 집계한다 (공식 청구 건수와 다를 수 있음).
+    record_odsay_request()
     r = requests.get(ODSAY_URL, params={"apiKey": odsay_key, "SX": a[1], "SY": a[0],
                     "EX": b[1], "EY": b[0], "OPT": 0}, timeout=20)
     r.raise_for_status()
